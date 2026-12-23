@@ -407,8 +407,44 @@ static int TestCategoryListResponse()
     return 0;
 }
 
+static int TestAuthDataResponse()
+{
+    auto valid = StreamlabsTikTokAPI::ParseAuthDataResponse(
+        200, R"({"success":true,"data":{"oauth_token":"TOKEN","platform":"tiktok"}})");
+    CHECK(valid.success);
+    CHECK(valid.token == "TOKEN");
+    CHECK(valid.error.empty());
+
+    // Streamlabs Desktop consumes data.oauth_token even when extra fields
+    // are absent; the token is the required part of a 2xx response.
+    auto minimal = StreamlabsTikTokAPI::ParseAuthDataResponse(200, R"({"data":{"oauth_token":"T"}})");
+    CHECK(minimal.success);
+    CHECK(minimal.token == "T");
+
+    auto rejected = StreamlabsTikTokAPI::ParseAuthDataResponse(200, R"({"success":false})");
+    CHECK(!rejected.success);
+    CHECK(rejected.failure == TikTokFailure::Auth);
+    CHECK(rejected.token.empty());
+
+    auto missing = StreamlabsTikTokAPI::ParseAuthDataResponse(200, R"({"success":true,"data":{}})");
+    CHECK(!missing.success);
+    CHECK(missing.failure == TikTokFailure::InvalidResponse);
+    CHECK(missing.token.empty());
+
+    auto badJson = StreamlabsTikTokAPI::ParseAuthDataResponse(200, "not json");
+    CHECK(!badJson.success);
+    CHECK(badJson.failure == TikTokFailure::InvalidResponse);
+
+    auto unauthorized = StreamlabsTikTokAPI::ParseAuthDataResponse(401, "{}");
+    CHECK(!unauthorized.success);
+    CHECK(unauthorized.failure == TikTokFailure::Auth);
+    return 0;
+}
+
 int main()
 {
+    if (TestAuthDataResponse())
+        return 1;
     if (TestCategoryExactMatch())
         return 1;
     if (TestCategoryNoFuzzyMatch())

@@ -33,6 +33,25 @@ static int TestAuthUrlShape()
     return 0;
 }
 
+static int TestExternalAuthUrlShape()
+{
+    const QUrl url = TikTokAuthUrl::BuildStreamlabsExternalAuthUrl("CHALLENGE", 45678);
+    CHECK(url.scheme() == "https");
+    CHECK(url.host() == "streamlabs.com");
+    CHECK(url.path() == "/slobs/login");
+    const QUrlQuery query(url);
+    CHECK(query.queryItemValue("skip_splash") == "true");
+    CHECK(query.queryItemValue("external") == "electron");
+    CHECK(query.queryItemValue("tiktok") == "1");
+    CHECK(query.queryItemValue("force_verify") == "1");
+    CHECK(query.queryItemValue("origin") == "slobs");
+    CHECK(query.queryItemValue("port") == "45678");
+    CHECK(query.queryItemValue("code_challenge") == "CHALLENGE");
+    CHECK(query.queryItemValue("code_flow") == "true");
+    CHECK(!query.queryItemValue("_").isEmpty());
+    return 0;
+}
+
 static int TestExchangeUrlEncoding()
 {
     // Values needing encoding must round-trip (proves QUrlQuery use).
@@ -192,6 +211,8 @@ static int TestLogSafeForms(){
 int main()
 {
     if (TestAuthUrlShape())
+        return 1;
+    if (TestExternalAuthUrlShape())
         return 1;
     if (TestExchangeUrlEncoding())
         return 1;

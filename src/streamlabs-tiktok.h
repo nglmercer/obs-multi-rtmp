@@ -37,6 +37,15 @@ private:
     const std::atomic<bool> *previous_;
 };
 
+// Result of the PKCE authorization-code exchange. `token` is a secret:
+// callers must never log it or persist it before account validation.
+struct TikTokAuthDataResult {
+    bool success = false;
+    TikTokFailure failure = TikTokFailure::None;
+    std::string error;
+    std::string token;
+};
+
 // Result of POST /slobs/tiktok/stream/start. `server` and `key` are secrets:
 // callers must never log them or persist them.
 struct TikTokStartResult {
@@ -116,6 +125,11 @@ inline CredentialValidation ClassifyCredentialResult(const TikTokResult &result)
 // at the libcurl default (enabled). This class never logs credentials.
 class StreamlabsTikTokAPI {
 public:
+    // Exchanges one loopback-PKCE authorization code without requiring an
+    // embedded browser session, matching Streamlabs Desktop's external flow.
+    static TikTokAuthDataResult ExchangePkceAuthorizationCode(const std::string &code,
+                                                              const std::string &verifier);
+
     static TikTokStartResult StartStream(const std::string &token, const std::string &title,
                                          const std::string &categoryId, bool matureContent);
     static TikTokStartResult StartStream(const std::string &token, const std::string &title,
@@ -130,6 +144,7 @@ public:
     static TikTokCategoryListResult ListCategories(const std::string &token, const std::string &query);
 
     // Pure response parsing (no network); exposed as a test seam.
+    static TikTokAuthDataResult ParseAuthDataResponse(long httpCode, const std::string &body);
     static TikTokStartResult ParseStartResponse(long httpCode, const std::string &body);
     static TikTokCategoryResult ParseCategoryResponse(long httpCode, const std::string &body,
                                                       const std::string &wantedCategory);

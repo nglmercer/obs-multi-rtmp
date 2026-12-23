@@ -7,6 +7,8 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QCoreApplication>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
@@ -19,6 +21,7 @@
 #include "tiktok/auth-browser-factory.h"
 #include "tiktok/auth-dialog.h"
 #include "tiktok/auth-flow.h"
+#include "tiktok/auth-loopback.h"
 #include "tiktok/auth-url.h"
 #include "tiktok/constants.h"
 #include "tiktok/credential-store.h"
@@ -47,6 +50,29 @@ std::atomic<int> g_activeLives{0};
 // holds a single entry, so without this a stale removal landing after a
 // newer login's save would destroy the live credential.
 std::mutex g_storeMutex;
+
+bool OpenUrlInSystemBrowser(const QUrl &url)
+{
+#if defined(Q_OS_LINUX)
+    // AppImage hosts may export Qt/library search variables for OBS itself.
+    // A browser is a separate process and must not inherit that runtime.
+    // xdg-open still receives the normal session/bus/display environment.
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.remove(QStringLiteral("LD_LIBRARY_PATH"));
+    environment.remove(QStringLiteral("LD_PRELOAD"));
+    environment.remove(QStringLiteral("QT_PLUGIN_PATH"));
+    environment.remove(QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"));
+    environment.remove(QStringLiteral("QTWEBENGINEPROCESS_PATH"));
+
+    QProcess launcher;
+    launcher.setProgram(QStringLiteral("xdg-open"));
+    launcher.setArguments({url.toString()});
+    launcher.setProcessEnvironment(environment);
+    if (launcher.startDetached())
+        return true;
+#endif
+    return QDesktopServices::openUrl(url);
+}
 
 } // namespace
 
@@ -413,70 +439,61 @@ void TikTokAuthManager::pumpLegacyMigration()
 
 void TikTokAuthManager::login(QWidget *parent)
 {
+    Q_UNUSED(parent);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (loginActive_) {
-            if (dialog_)
-                dialog_->raise();
+        if (loginActive_)
             return;
-        }
     }
-    if (!browserAvailable()) {
-        blog(LOG_WARNING, TAG "TikTok: no login browser backend in this build");
-        emit loginFailed(QString::fromUtf8(obs_module_text("TikTok.BrowserUnavailable")));
+
+    PkcePair pkce = GeneratePkce();
+    if (pkce.verifier.isEmpty() || pkce.challenge.isEmpty()) {
+        emit loginFailed(QString::fromUtf8(obs_module_text("TikTok.LoginFailed")));
+        return;
+    }
+
+    auto server = std::make_unique<TikTokLoopbackAuthServer>();
+    if (!server->start()) {
+        blog(LOG_WARNING, TAG "TikTok: could not start loopback login listener");
+        emit loginFailed(QString::fromUtf8(obs_module_text("TikTok.LoginFailed")));
         return;
     }
 
     const uint64_t attempt = ++loginAttempt_;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Only a validated session is worth keeping when re-login fails;
+        // Only a valid current session is deliberately retained across a
+        // re-login failure; an invalid/expired credential (NeedsLogin) or
         // a merely retained (NetworkUnknown) credential is not.
         reauthing_ = (status_ == Status::Authenticated) && !token_.empty();
         loginActive_ = true;
+        externalPkce_ = pkce;
+        externalPkceValid_ = true;
     }
-    flow_ = std::make_unique<TikTokAuthFlow>(attempt);
-    if (flow_->pkce().verifier.isEmpty() || flow_->pkce().challenge.isEmpty()) {
-        finishLoginAttempt(attempt, QString::fromUtf8(obs_module_text("TikTok.LoginFailed")));
-        return;
-    }
+    flow_.reset();
 
-    blog(LOG_INFO, TAG "TikTok: login attempt started");
+    QObject::connect(server.get(), &TikTokLoopbackAuthServer::callbackReceived, this,
+                     [this, attempt](bool success, const QString &code) {
+                         bool active = false;
+                         {
+                             std::lock_guard<std::mutex> lock(mutex_);
+                             active = loginActive_ && attempt == loginAttempt_;
+                         }
+                         if (!active)
+                             return;
+                         if (!success) {
+                             finishLoginAttempt(
+                                 attempt, QString::fromUtf8(obs_module_text("TikTok.LoginFailed")));
+                             return;
+                         }
+                         startExternalExchange(attempt, code);
+                     });
+
+    externalServer_ = std::move(server);
+
+    blog(LOG_INFO, TAG "TikTok: external login attempt started");
     setStatus(Status::LoggingIn);
     emit loginStarted();
-
-    dialog_ = new TikTokAuthDialog(parent);
-    if (!dialog_->browserAvailable()) {
-        finishLoginAttempt(attempt,
-                           QString::fromUtf8(obs_module_text("TikTok.BrowserUnavailable")));
-        return;
-    }
-    if (!dialog_->browserError().isEmpty()) {
-        // The backend failed while the dialog was created (for example a
-        // missing runtime): report it right away instead of waiting for the
-        // initialization timeout.
-        finishLoginAttempt(attempt, dialog_->browserError());
-        return;
-    }
-    QObject::connect(dialog_, &TikTokAuthDialog::urlObserved, this,
-                     [this, attempt](const QUrl &url) { onDialogUrl(attempt, url); });
-    QObject::connect(dialog_, &TikTokAuthDialog::pageLoadFinished, this,
-                     [this, attempt](bool ok, const QUrl &url) { onDialogLoad(attempt, ok, url); });
-    QObject::connect(dialog_, &TikTokAuthDialog::browserReady, this,
-                     [this, attempt]() { onBrowserReady(attempt); });
-    QObject::connect(dialog_, &TikTokAuthDialog::browserFailed, this,
-                     [this, attempt](const QString &error) { onBrowserFailed(attempt, error); });
-    QObject::connect(dialog_, &QDialog::rejected, this, [this, attempt]() {
-        // Dialog closed: cancel only if this attempt is still active.
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (loginActive_ && attempt == loginAttempt_)
-            QMetaObject::invokeMethod(this, [this, attempt]() { cancelLogin(); },
-                                      Qt::QueuedConnection);
-    });
-
-    QObject::connect(dialog_, &QObject::destroyed, this, [this, attempt]() {
-        if (loginActive_ && attempt == loginAttempt_) cancelLogin();
-    });
 
     stopLoginTimers();
     overallTimeout_ = new QTimer(this);
@@ -486,32 +503,12 @@ void TikTokAuthManager::login(QWidget *parent)
     });
     overallTimeout_->start(kOverallTimeoutMs);
 
-    lastPolledUrl_ = QUrl();
-    authUrlPollInProgress_ = false;
-
-    browserInitTimer_ = new QTimer(this);
-    browserInitTimer_->setSingleShot(true);
-    QObject::connect(browserInitTimer_, &QTimer::timeout, this, [this, attempt]() {
-        bool pending = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            pending = loginActive_ && attempt == loginAttempt_ && dialog_ &&
-                      !dialog_->isBrowserReady();
-        }
-        if (!pending)
-            return;
-        blog(LOG_WARNING, TAG "[TikTokAuth] Browser initialization timed out");
-        finishLoginAttempt(attempt, QString::fromUtf8(obs_module_text("TikTok.LoginTimeout")));
-    });
-    browserInitTimer_->start(kBrowserInitTimeoutMs);
-
-    // The backend initializes asynchronously. Some backends are ready
-    // before the caller can connect (the signal is emitted inside the
-    // dialog constructor), so the ready state is checked explicitly.
-    if (dialog_->isBrowserReady())
-        onBrowserReady(attempt);
-
-    dialog_->show();
+    const QUrl authUrl = TikTokAuthUrl::BuildStreamlabsExternalAuthUrl(pkce.challenge,
+                                                                       externalServer_->port());
+    if (!OpenUrlInSystemBrowser(authUrl)) {
+        blog(LOG_WARNING, TAG "TikTok: could not open the system browser");
+        finishLoginAttempt(attempt, QString::fromUtf8(obs_module_text("TikTok.LoginFailed")));
+    }
 }
 
 void TikTokAuthManager::onBrowserReady(uint64_t attempt)
@@ -586,6 +583,69 @@ void TikTokAuthManager::startUrlPolling(uint64_t attempt)
     authUrlPollTimer_->start();
 }
 
+void TikTokAuthManager::startExternalExchange(uint64_t attempt, const QString &code)
+{
+    std::string verifier;
+    bool isReauth = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!loginActive_ || attempt != loginAttempt_ || !externalPkceValid_)
+            return;
+        verifier = externalPkce_.verifier.toStdString();
+        isReauth = reauthing_;
+        // The verifier is single-use. Scrub the manager copy before the
+        // network exchange starts; the worker owns the only remaining copy.
+        externalPkce_.verifier.clear();
+        externalPkce_.challenge.clear();
+        externalPkceValid_ = false;
+    }
+
+    setStatus(Status::Validating);
+    auto exchange = std::make_shared<TikTokAuthDataResult>();
+    const std::string codeText = code.toStdString();
+    auto job = TikTokWorkerService::instance().submit(
+        this,
+        [codeText, verifier, exchange](const std::shared_ptr<TikTokJobContext> &) {
+            *exchange = StreamlabsTikTokAPI::ExchangePkceAuthorizationCode(codeText, verifier);
+        },
+        [this, attempt, exchange, isReauth](const std::shared_ptr<TikTokJobContext> &) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!loginActive_ || attempt != loginAttempt_)
+                    return; // superseded: discard candidate
+            }
+            if (!exchange->success) {
+                blog(LOG_WARNING, TAG "[TikTokAuth] PKCE token exchange failed (failure=%d)",
+                     static_cast<int>(exchange->failure));
+                const QString message =
+                    exchange->failure == TikTokFailure::Network ||
+                            exchange->failure == TikTokFailure::Timeout
+                        ? QString::fromUtf8(obs_module_text("Error.TikTokNetwork"))
+                        : QString::fromUtf8(obs_module_text("TikTok.LoginFailed"));
+                finishLoginAttempt(attempt, message);
+                return;
+            }
+            blog(LOG_INFO, TAG "[TikTokAuth] Token received; token validation started");
+            validateCandidateOnWorker(attempt, exchange->token, isReauth);
+        },
+        false);
+    if (!job) {
+        finishLoginAttempt(attempt, QString());
+    }
+}
+
+void TikTokAuthManager::stopExternalLogin()
+{
+    if (externalServer_) {
+        externalServer_->stop();
+        externalServer_->deleteLater();
+        externalServer_.release();
+    }
+    externalPkce_.verifier.clear();
+    externalPkce_.challenge.clear();
+    externalPkceValid_ = false;
+}
+
 void TikTokAuthManager::cancelLogin()
 {
     uint64_t attempt = 0;
@@ -608,7 +668,7 @@ void TikTokAuthManager::openLiveAccessApplication(QWidget *parent)
     if (!browserAvailable()) {
         // Help link only (not a credential flow), so the external
         // browser is an acceptable fallback here.
-        QDesktopServices::openUrl(QUrl(QString::fromLatin1(TikTokConstants::kLiveAccessApplyUrl)));
+        OpenUrlInSystemBrowser(QUrl(QString::fromLatin1(TikTokConstants::kLiveAccessApplyUrl)));
         return;
     }
     blog(LOG_INFO, TAG "TikTok: opening LIVE-access application page");
@@ -1215,6 +1275,7 @@ void TikTokAuthManager::saveLoginCredential(uint64_t attempt, const std::string 
                 applyOpened_ = false;
             }
             stopLoginTimers();
+            stopExternalLogin();
             teardownDialog();
             flow_.reset();
             blog(LOG_INFO, TAG "TikTok: login succeeded");
@@ -1248,6 +1309,7 @@ void TikTokAuthManager::finishLoginAttempt(uint64_t attempt, const QString &erro
         reauthing_ = false;
     }
     stopLoginTimers();
+    stopExternalLogin();
     // Scrub the live WebView session before teardown so a failed or
     // cancelled attempt cannot re-persist its cookies on destruction.
     scrubDialogSession();
@@ -1340,6 +1402,14 @@ void TikTokAuthManager::shutdown()
     teardownDialog();
     if (applyDialog_)
         applyDialog_->close();
+    if (externalServer_) {
+        externalServer_->disconnect();
+        externalServer_->stop();
+        externalServer_.reset();
+    }
+    externalPkce_.verifier.clear();
+    externalPkce_.challenge.clear();
+    externalPkceValid_ = false;
     flow_.reset();
     // Destroy browser callbacks and timer functors while the plugin is
     // still mapped; deleteLater alone is insufficient during unload.
