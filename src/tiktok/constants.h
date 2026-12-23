@@ -12,7 +12,7 @@ namespace TikTokConstants {
 // Production Streamlabs TikTok API base.
 constexpr const char *kApiBase = "https://streamlabs.com/api/v5/slobs/tiktok";
 
-// OAuth token-exchange endpoint (executed in the WebView page context).
+// OAuth token-exchange endpoint used by the PKCE login flow.
 constexpr const char *kAuthDataUrl = "https://streamlabs.com/api/v5/slobs/auth/data";
 
 // First page of the embedded login flow.

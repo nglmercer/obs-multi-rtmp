@@ -149,22 +149,23 @@ wsl -e flatpak run com.obsproject.Studio
 同步到正式发布版本。Flathub 通常还需要一个独立打包仓库及 `flathub.json`；其中
 `only-arches` 应与实际测试过的架构一致。
 
-## TikTok 登录：WebEngine 与凭据存储
+## TikTok 登录：外部浏览器 PKCE 与凭据存储
 
-TikTok 登录使用内嵌的 Qt WebEngine 浏览器完成 TikTok/Streamlabs 交互授权，
-其余 API 调用（`/info`、分类搜索、创建/结束 LIVE）仍是原生 C++ HTTPS 请求。
+TikTok 登录现在使用系统默认浏览器完成 TikTok/Streamlabs 授权。插件只在
+`127.0.0.1` 的随机端口启动短生命周期 loopback 监听器接收 PKCE callback，
+随后直接由原生 C++ HTTPS 请求交换凭证；`/info`、分类搜索、创建/结束 LIVE
+也继续使用原生 HTTPS 请求。
 
-- 构建期：CMake 会独立探测 `Qt6::WebEngineCore` /
-  `Qt6::WebEngineWidgets`（"有 Qt Widgets" 不等于 "有 Qt WebEngine"）。
-  缺失时构建仍能成功，但登录对话框会提示当前包不支持内嵌登录，
-  不会回退到手动 token。
-- 后端选择：Linux 固定使用 Qt WebEngine 后端，可用
-  `-DTIKTOK_BROWSER_BACKEND=qtwebengine` 显式指定（默认 `auto` 在
-  Linux/macOS 上同样选择 Qt WebEngine；`webview2` 仅限 Windows）。
-  开关 `ENABLE_TIKTOK_LOGIN=ON` 时若无法配置任何后端，配置阶段直接失败。
-- 运行期：除编译通过外，还必须在最终 OBS Flatpak 沙箱内确认
-  `QtWebEngineProcess` 及 resources/locales 存在且可启动，并验证登录窗口
-  能打开 TikTok 与 Streamlabs 页面、Cookie 与 JavaScript 正常工作。
+- Linux 默认构建不再链接 `libQt6WebEngine*`。因此 Qt WebEngine 缺失或
+  与 OBS AppImage 内嵌 Qt 不匹配时，不会导致整个插件被拒绝加载；手动
+  RTMP 与 TikTok 登录都不依赖内嵌浏览器进程。
+- Flatpak 内打开浏览器依赖桌面 portal / 默认浏览器配置。必须在最终
+  Flatpak 环境验证点击 “Login with TikTok” 能打开浏览器、授权后能回到
+  loopback callback，并完成账号验证。
+- `TIKTOK_BROWSER_BACKEND` / `ENABLE_TIKTOK_LOGIN` 只影响遗留的内嵌页面
+  后端，不再是 TikTok 登录的必要条件。`auto` 不会隐式选择 Qt WebEngine；
+  只有显式 `-DTIKTOK_BROWSER_BACKEND=qtwebengine` 的自定义构建才会产生
+  该依赖，也并不适合作为跨 AppImage 的通用二进制。
 - 扩展清单（`build-extension: true`）继承 OBS 主应用的沙箱权限，扩展自身
   无法追加 D-Bus 权限。Linux 凭据后端通过 `dlopen` 使用 Secret Service
   （libsecret）；若沙箱内无法访问 `org.freedesktop.secrets`，插件自动降级为

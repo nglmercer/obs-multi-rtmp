@@ -28,12 +28,14 @@
 #include <vector>
 
 #include "tiktok/auth-models.h"
+#include "tiktok/pkce.h"
 
 struct TikTokAccountResult;
 class ICredentialStore;
 class StreamlabsTikTokClient;
 class TikTokAuthDialog;
 class TikTokAuthFlow;
+class TikTokLoopbackAuthServer;
 class QTimer;
 class QWidget;
 
@@ -152,6 +154,8 @@ private:
     void saveLoginCredential(uint64_t attempt, const std::string &candidateToken,
                              TikTokAccountResult account);
     void validateCandidateOnWorker(uint64_t attempt, std::string candidateToken, bool isReauth);
+    void startExternalExchange(uint64_t attempt, const QString &code);
+    void stopExternalLogin();
     void startExchange(uint64_t attempt, const QString &code, const QString &expectedPage);
     void runExchangeStarter(uint64_t attempt);
     void pollExchange(uint64_t attempt);
@@ -208,6 +212,9 @@ private:
     bool loginActive_ = false;
     bool reauthing_ = false;
     std::unique_ptr<TikTokAuthFlow> flow_;
+    std::unique_ptr<TikTokLoopbackAuthServer> externalServer_;
+    PkcePair externalPkce_;
+    bool externalPkceValid_ = false;
     QPointer<TikTokAuthDialog> dialog_;
     QPointer<TikTokAuthDialog> applyDialog_;
     QTimer *authUrlPollTimer_ = nullptr;

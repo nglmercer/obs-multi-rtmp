@@ -23,6 +23,11 @@ namespace TikTokAuthUrl {
 // skip_splash=1&tiktok=1&code_challenge=<challenge>
 QUrl BuildStreamlabsAuthUrl(const QByteArray &challenge);
 
+// External-browser PKCE login, matching Streamlabs Desktop: the loopback
+// port and code_challenge are bound server-side, then Streamlabs redirects
+// the user's default browser back to 127.0.0.1 with the authorization code.
+QUrl BuildStreamlabsExternalAuthUrl(const QByteArray &challenge, quint16 loopbackPort);
+
 // https://streamlabs.com/api/v5/slobs/auth/data?code=<code>&
 // code_verifier=<verifier>
 QUrl BuildExchangeUrl(const QString &code, const QByteArray &verifier);

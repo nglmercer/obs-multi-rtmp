@@ -283,6 +283,102 @@ std::string StreamlabsTikTokAPI::TruncateToChars(const std::string &text, size_t
     return text.substr(0, bytes);
 }
 
+TikTokAuthDataResult StreamlabsTikTokAPI::ParseAuthDataResponse(long httpCode, const std::string &body)
+{
+    TikTokAuthDataResult result;
+    if (httpCode < 200 || httpCode > 299) {
+        result.failure = ClassifyHttpStatus(httpCode);
+        result.error = WithServerMessage(DescribeHttpError(httpCode), body);
+        return result;
+    }
+
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(body);
+    } catch (const std::exception &) {
+        result.failure = TikTokFailure::InvalidResponse;
+        result.error = "Invalid JSON in Streamlabs authentication response.";
+        return result;
+    }
+    if (!root.is_object()) {
+        result.failure = TikTokFailure::InvalidResponse;
+        result.error = "Streamlabs authentication response was not an object.";
+        return result;
+    }
+    const auto successIt = root.find("success");
+    if (successIt != root.end() && successIt->is_boolean() && !successIt->get<bool>()) {
+        result.failure = TikTokFailure::Auth;
+        result.error = WithServerMessage("Streamlabs rejected the login.", body);
+        return result;
+    }
+
+    const auto dataIt = root.find("data");
+    if (dataIt == root.end() || !dataIt->is_object()) {
+        result.failure = TikTokFailure::InvalidResponse;
+        result.error = "Streamlabs authentication response was incomplete.";
+        return result;
+    }
+    const auto tokenIt = dataIt->find("oauth_token");
+    if (tokenIt == dataIt->end() || !tokenIt->is_string() || tokenIt->get<std::string>().empty()) {
+        result.failure = TikTokFailure::InvalidResponse;
+        result.error = "Streamlabs authentication response did not include a credential.";
+        return result;
+    }
+
+    result.success = true;
+    result.token = tokenIt->get<std::string>();
+    return result;
+}
+
+TikTokAuthDataResult StreamlabsTikTokAPI::ExchangePkceAuthorizationCode(const std::string &code,
+                                                                        const std::string &verifier)
+{
+    TikTokAuthDataResult result;
+    if (code.empty() || verifier.empty()) {
+        result.failure = TikTokFailure::InvalidResponse;
+        result.error = "The login callback was incomplete.";
+        return result;
+    }
+
+    CurlEasy curl(curl_easy_init());
+    if (!curl) {
+        result.failure = TikTokFailure::Network;
+        result.error = "Could not initialize the Streamlabs request.";
+        return result;
+    }
+
+    CurlEscaped escapedCode(curl_easy_escape(curl.get(), code.data(), static_cast<int>(code.size())));
+    CurlEscaped escapedVerifier(
+        curl_easy_escape(curl.get(), verifier.data(), static_cast<int>(verifier.size())));
+    if (!escapedCode || !escapedVerifier) {
+        result.failure = TikTokFailure::InvalidResponse;
+        result.error = "Could not encode the login exchange.";
+        return result;
+    }
+
+    const std::string url = std::string(TikTokConstants::kAuthDataUrl) + "?code=" + escapedCode.get() +
+                            "&code_verifier=" + escapedVerifier.get();
+    ResponseBuffer response;
+    ApplyCommonOptions(curl.get(), &response);
+    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_HTTPGET, 1L);
+
+    CurlHeaders headers;
+    curl_slist *rawHeaders = headers.release();
+    rawHeaders = curl_slist_append(rawHeaders, "Accept: application/json");
+    rawHeaders = curl_slist_append(rawHeaders, "X-Requested-With: XMLHttpRequest");
+    headers.reset(rawHeaders);
+    curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+
+    const CURLcode codeResult = curl_easy_perform(curl.get());
+    if (MapCurlError(codeResult, response, &result.failure, &result.error))
+        return result;
+
+    long httpCode = 0;
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &httpCode);
+    return ParseAuthDataResponse(httpCode, response.data);
+}
+
 TikTokStartResult StreamlabsTikTokAPI::ParseStartResponse(long httpCode, const std::string &body)
 {
     TikTokStartResult result;

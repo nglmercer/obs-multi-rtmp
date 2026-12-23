@@ -1,6 +1,7 @@
 #include "tiktok/auth-url.h"
 #include "tiktok/constants.h"
 
+#include <QDateTime>
 #include <QUrlQuery>
 
 namespace TikTokAuthUrl {
@@ -14,6 +15,23 @@ QUrl BuildStreamlabsAuthUrl(const QByteArray &challenge)
     query.addQueryItem(QStringLiteral("skip_splash"), QStringLiteral("1"));
     query.addQueryItem(QStringLiteral("tiktok"), QStringLiteral("1"));
     query.addQueryItem(QStringLiteral("code_challenge"), QString::fromLatin1(challenge));
+    url.setQuery(query);
+    return url;
+}
+
+QUrl BuildStreamlabsExternalAuthUrl(const QByteArray &challenge, quint16 loopbackPort)
+{
+    QUrl url(QStringLiteral("https://streamlabs.com/slobs/login"));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("_"), QString::number(QDateTime::currentMSecsSinceEpoch()));
+    query.addQueryItem(QStringLiteral("skip_splash"), QStringLiteral("true"));
+    query.addQueryItem(QStringLiteral("external"), QStringLiteral("electron"));
+    query.addQueryItem(QStringLiteral("tiktok"), QStringLiteral("1"));
+    query.addQueryItem(QStringLiteral("force_verify"), QStringLiteral("1"));
+    query.addQueryItem(QStringLiteral("origin"), QStringLiteral("slobs"));
+    query.addQueryItem(QStringLiteral("port"), QString::number(loopbackPort));
+    query.addQueryItem(QStringLiteral("code_challenge"), QString::fromLatin1(challenge));
+    query.addQueryItem(QStringLiteral("code_flow"), QStringLiteral("true"));
     url.setQuery(query);
     return url;
 }

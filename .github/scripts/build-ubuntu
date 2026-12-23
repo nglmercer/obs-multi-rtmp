@@ -232,7 +232,7 @@ ${_usage_host:-}"
       backend="$(<${backend_marker})"
       log_info "TikTok login backend: ${backend}"
       if [[ ${backend} == 'none' ]] {
-        log_warning 'No TikTok login backend was configured: the packaged plugin cannot log in.'
+        log_info 'No embedded TikTok browser backend was configured: external-browser PKCE login remains available.'
       }
     } else {
       log_warning "The build did not report a TikTok login backend (${backend_marker} is missing)."
@@ -240,6 +240,17 @@ ${_usage_host:-}"
 
     log_group "Building ${product_name}..."
     cmake ${cmake_build_args}
+
+    local module_path="build_${target##*-}/${product_name}.so"
+    if [[ -r ${module_path} ]] && command -v readelf >/dev/null 2>&1; then
+      if readelf -d ${module_path} | grep -Eq 'libQt6WebEngine|libsecret|libglib-2.0'; then
+        log_error "${module_path} links a non-portable desktop library; Linux OBS/AppImage hosts must be able to load it without Qt WebEngine or libsecret"
+        exit 1
+      fi
+      log_info 'Verified Linux module has no direct Qt WebEngine/libsecret dependency.'
+    else
+      log_warning "Could not verify Qt WebEngine/libsecret linkage for ${module_path}."
+    fi
   }
 
   log_group "Installing ${product_name}..."

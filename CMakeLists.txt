@@ -6,9 +6,9 @@ project(${_name} VERSION ${_version})
 
 option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" OFF)
 option(ENABLE_QT "Use Qt functionality" OFF)
-set(ENABLE_TIKTOK_LOGIN "ON" CACHE STRING "Embedded TikTok login: ON, OFF, or AUTO when a browser backend is available")
+set(ENABLE_TIKTOK_LOGIN "ON" CACHE STRING "Legacy embedded TikTok browser pages: ON, OFF, or AUTO when a backend is available (login itself uses external PKCE)")
 set_property(CACHE ENABLE_TIKTOK_LOGIN PROPERTY STRINGS ON OFF AUTO)
-set(TIKTOK_BROWSER_BACKEND "auto" CACHE STRING "TikTok login browser backend: auto, webview2, qtwebengine or none")
+set(TIKTOK_BROWSER_BACKEND "auto" CACHE STRING "Legacy embedded browser backend: auto, webview2, qtwebengine or none")
 set_property(CACHE TIKTOK_BROWSER_BACKEND PROPERTY STRINGS auto webview2 qtwebengine none)
 
 include(compilerconfig)
@@ -27,9 +27,10 @@ target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::libobs)
 find_package(CURL REQUIRED)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE CURL::libcurl)
 
-# Optional Linux secure credential backend. When libsecret development
-# files are available, link them and use the official API. Otherwise the
-# plugin still builds and uses the memory-only credential fallback.
+# Optional Linux secure credential backend. libsecret is dlopen-ed at
+# runtime rather than linked: a missing desktop-library SONAME must not
+# prevent the OBS module itself from loading. Otherwise the plugin still
+# builds and uses the memory-only credential fallback.
 set(TIKTOK_HAVE_LIBSECRET OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PkgConfig QUIET)
@@ -54,16 +55,17 @@ if(NOT TIKTOK_BROWSER_BACKEND MATCHES "^(auto|webview2|qtwebengine|none)$")
 endif()
 
 if(ENABLE_QT)
-  find_package(Qt6 COMPONENTS Widgets Core REQUIRED)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Widgets)
+  find_package(Qt6 COMPONENTS Widgets Core Network REQUIRED)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Widgets Qt6::Network)
 
   # ---------------------------------------------------------------------------
-  # TikTok login browser backend
+  # Legacy embedded browser backend
   #
-  # The embedded login needs a browser backend. Windows uses the native
-  # Microsoft Edge WebView2 (no Qt WebEngine runtime required), Linux and
-  # macOS use Qt WebEngine. ENABLE_TIKTOK_LOGIN decides whether a missing
-  # backend is a configuration error (ON) or only a warning (AUTO).
+  # Account login always uses external-browser PKCE and does not need any of
+  # these embedded backends. This section only builds optional embedded pages
+  # (currently the LIVE-access application helper). AUTO may select native
+  # WebView2 on Windows, but never Qt WebEngine: direct WebEngine linkage
+  # makes Linux AppImage hosts reject the module before fallback code runs.
   # ---------------------------------------------------------------------------
   set(TIKTOK_BROWSER_BACKEND_SELECTED "none")
   set(TIKTOK_HAVE_WEBENGINE OFF)
@@ -97,13 +99,10 @@ if(ENABLE_QT)
           set(TIKTOK_BROWSER_BACKEND_SELECTED "webview2")
         endif()
       endif()
-      if(TIKTOK_BROWSER_BACKEND_SELECTED STREQUAL "none")
-        find_package(Qt6 QUIET COMPONENTS WebEngineCore WebEngineWidgets)
-        if(TARGET Qt6::WebEngineCore AND TARGET Qt6::WebEngineWidgets)
-          set(TIKTOK_HAVE_WEBENGINE ON)
-          set(TIKTOK_BROWSER_BACKEND_SELECTED "qtwebengine")
-        endif()
-      endif()
+      # Qt WebEngine is never selected implicitly: linking it into the OBS
+      # module makes Linux AppImage hosts reject the whole plugin before any
+      # fallback can run. External-browser PKCE is the portable login path;
+      # qtwebengine remains available only as an explicit legacy backend.
     endif()
   endif()
 
@@ -133,11 +132,7 @@ if(ENABLE_QT)
   if(ENABLE_TIKTOK_LOGIN STREQUAL "OFF")
     message(STATUS "obs-multi-rtmp: embedded TikTok login disabled by configuration")
   elseif(TIKTOK_BROWSER_BACKEND_SELECTED STREQUAL "none")
-    if(ENABLE_TIKTOK_LOGIN STREQUAL "ON")
-      message(FATAL_ERROR "obs-multi-rtmp: ENABLE_TIKTOK_LOGIN=ON requires a TikTok login browser backend, but none could be configured (TIKTOK_BROWSER_BACKEND=${TIKTOK_BROWSER_BACKEND})")
-    else()
-      message(WARNING "obs-multi-rtmp: embedded TikTok login disabled (no browser backend available; TIKTOK_BROWSER_BACKEND=${TIKTOK_BROWSER_BACKEND})")
-    endif()
+    message(STATUS "obs-multi-rtmp: no embedded login browser backend; using external-browser PKCE login")
   else()
     message(STATUS "obs-multi-rtmp: embedded TikTok login enabled (browser backend: ${TIKTOK_BROWSER_BACKEND_SELECTED})")
   endif()
@@ -200,6 +195,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
   ./src/tiktok/pkce.cpp
   ./src/tiktok/auth-url.h
   ./src/tiktok/auth-url.cpp
+  ./src/tiktok/auth-loopback.h
+  ./src/tiktok/auth-loopback.cpp
   ./src/tiktok/exchange.h
   ./src/tiktok/exchange.cpp
   ./src/tiktok/credential-store.h
@@ -239,7 +236,8 @@ elseif(APPLE)
   # macOS Keychain Services.
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "-framework Security" "-framework CoreFoundation")
 elseif(TIKTOK_HAVE_LIBSECRET)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE PkgConfig::LIBSECRET)
+  target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${LIBSECRET_INCLUDE_DIRS})
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
   target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE TIKTOK_USE_LIBSECRET=1)
 endif()
 
@@ -268,7 +266,8 @@ if(BUILD_TESTING)
   elseif(WIN32)
     target_link_libraries(test-tiktok-credential-store PRIVATE Advapi32)
   elseif(TIKTOK_HAVE_LIBSECRET)
-    target_link_libraries(test-tiktok-credential-store PRIVATE PkgConfig::LIBSECRET)
+    target_include_directories(test-tiktok-credential-store PRIVATE ${LIBSECRET_INCLUDE_DIRS})
+    target_link_libraries(test-tiktok-credential-store PRIVATE ${CMAKE_DL_LIBS})
     target_compile_definitions(test-tiktok-credential-store PRIVATE TIKTOK_USE_LIBSECRET=1)
   endif()
   add_test(NAME tiktok-credential-store COMMAND test-tiktok-credential-store)
@@ -283,9 +282,9 @@ if(BUILD_TESTING)
   target_link_libraries(test-tiktok-cleanup PRIVATE Threads::Threads)
   add_test(NAME tiktok-cleanup COMMAND test-tiktok-cleanup)
 
-  # Qt-based pure-logic tests (no WebEngine, no OBS needed).
-  find_package(Qt6 COMPONENTS Core QUIET)
-  if(Qt6Core_FOUND)
+  # Qt-based tests (no WebEngine, no OBS needed).
+  find_package(Qt6 COMPONENTS Core Network QUIET)
+  if(Qt6Core_FOUND AND Qt6Network_FOUND)
     add_executable(test-tiktok-pkce ./tests/test-tiktok-pkce.cpp ./src/tiktok/pkce.cpp)
     target_include_directories(test-tiktok-pkce PRIVATE ./src)
     target_link_libraries(test-tiktok-pkce PRIVATE Qt6::Core)
@@ -295,6 +294,15 @@ if(BUILD_TESTING)
     target_include_directories(test-tiktok-auth-url PRIVATE ./src)
     target_link_libraries(test-tiktok-auth-url PRIVATE Qt6::Core)
     add_test(NAME tiktok-auth-url COMMAND test-tiktok-auth-url)
+
+    add_executable(test-tiktok-auth-loopback
+      ./tests/test-tiktok-auth-loopback.cpp
+      ./src/tiktok/auth-loopback.cpp)
+    target_include_directories(test-tiktok-auth-loopback PRIVATE ./src)
+    target_link_libraries(test-tiktok-auth-loopback PRIVATE Qt6::Core Qt6::Network)
+    set_target_properties(test-tiktok-auth-loopback PROPERTIES AUTOMOC ON)
+    add_test(NAME tiktok-auth-loopback COMMAND test-tiktok-auth-loopback)
+    set_tests_properties(tiktok-auth-loopback PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(test-tiktok-auth-flow
       ./tests/test-tiktok-auth-flow.cpp
@@ -363,7 +371,7 @@ if(BUILD_TESTING AND ENABLE_QT AND ENABLE_FRONTEND_API)
   get_target_property(_lifecycle_includes ${CMAKE_PROJECT_NAME} INCLUDE_DIRECTORIES)
   target_include_directories(test-tiktok-lifecycle PRIVATE ${_lifecycle_includes})
   target_link_libraries(test-tiktok-lifecycle PRIVATE OBS::libobs OBS::obs-frontend-api
-    CURL::libcurl Qt6::Core Qt6::Widgets plugin-support)
+    CURL::libcurl Qt6::Core Qt6::Widgets Qt6::Network plugin-support)
   if(WIN32)
     target_link_libraries(test-tiktok-lifecycle PRIVATE Advapi32)
   elseif(APPLE)
@@ -385,7 +393,7 @@ if(BUILD_TESTING AND ENABLE_QT AND ENABLE_FRONTEND_API)
   get_target_property(_standalone_includes ${CMAKE_PROJECT_NAME} INCLUDE_DIRECTORIES)
   target_include_directories(test-tiktok-standalone PRIVATE ${_standalone_includes})
   target_link_libraries(test-tiktok-standalone PRIVATE OBS::libobs OBS::obs-frontend-api
-    CURL::libcurl Qt6::Core Qt6::Widgets plugin-support)
+    CURL::libcurl Qt6::Core Qt6::Widgets Qt6::Network plugin-support)
   if(WIN32)
     target_link_libraries(test-tiktok-standalone PRIVATE Advapi32)
   elseif(APPLE)

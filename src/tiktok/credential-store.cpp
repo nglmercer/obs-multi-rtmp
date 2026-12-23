@@ -201,6 +201,7 @@ std::unique_ptr<ICredentialStore> CreateSecureCredentialStore()
 
 #if defined(TIKTOK_USE_LIBSECRET)
 
+#include <dlfcn.h>
 #include <libsecret/secret.h>
 
 namespace {
@@ -215,22 +216,67 @@ const SecretSchema kTikTokSchema = {
     },
 };
 
+struct LibsecretApi {
+    using LookupSync = gchar *(*)(const SecretSchema *, GCancellable *, GError **, ...);
+    using StoreSync = gboolean (*)(const SecretSchema *, const gchar *, const gchar *, const gchar *,
+                                   GCancellable *, GError **, ...);
+    using ClearSync = gboolean (*)(const SecretSchema *, GCancellable *, GError **, ...);
+    using PasswordFree = void (*)(gchar *);
+
+    void *handle = nullptr;
+    LookupSync lookup = nullptr;
+    StoreSync store = nullptr;
+    ClearSync clear = nullptr;
+    PasswordFree freePassword = nullptr;
+
+    bool valid() const { return lookup && store && clear && freePassword; }
+};
+
+template <typename Fn>
+Fn LoadSecretSymbol(void *handle, const char *name)
+{
+    return reinterpret_cast<Fn>(dlsym(handle, name));
+}
+
+const LibsecretApi &GetLibsecretApi()
+{
+    // libsecret is intentionally dlopen-ed rather than linked. OBS Linux
+    // AppImages do not guarantee this desktop-library SONAME, and a hard
+    // DT_NEEDED entry would prevent the whole plugin from loading even
+    // though memory-only credential storage is a safe fallback.
+    static const LibsecretApi api = [] {
+        LibsecretApi loaded;
+        loaded.handle = dlopen("libsecret-1.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (!loaded.handle)
+            return loaded;
+        loaded.lookup = LoadSecretSymbol<LibsecretApi::LookupSync>(loaded.handle, "secret_password_lookup_sync");
+        loaded.store = LoadSecretSymbol<LibsecretApi::StoreSync>(loaded.handle, "secret_password_store_sync");
+        loaded.clear = LoadSecretSymbol<LibsecretApi::ClearSync>(loaded.handle, "secret_password_clear_sync");
+        loaded.freePassword = LoadSecretSymbol<LibsecretApi::PasswordFree>(loaded.handle, "secret_password_free");
+        if (!loaded.valid()) {
+            dlclose(loaded.handle);
+            return LibsecretApi{};
+        }
+        // The handle deliberately remains open for the lifetime of the
+        // process: unloading libsecret after use can invalidate types owned
+        // by its GLib dependencies.
+        return loaded;
+    }();
+    return api;
+}
+
 class LibsecretCredentialStore : public ICredentialStore {
 public:
     std::optional<std::string> load() override
     {
-        GError *error = nullptr;
-        gchar *password = secret_password_lookup_sync(
-            &kTikTokSchema, nullptr, &error, "service", TikTokConstants::kCredentialService,
+        const auto &api = GetLibsecretApi();
+        gchar *password = api.lookup(
+            &kTikTokSchema, nullptr, nullptr, "service", TikTokConstants::kCredentialService,
             "account", TikTokConstants::kCredentialAccount, nullptr);
-        if (error != nullptr) {
-            g_error_free(error);
-            error = nullptr;
-        }
         if (password == nullptr)
             return std::nullopt;
         std::string token(password);
-        secret_password_free(password);
+        api.freePassword(password);
         if (token.empty())
             return std::nullopt;
         return token;
@@ -240,24 +286,18 @@ public:
     {
         if (token.empty())
             return false;
-        GError *error = nullptr;
-        const gboolean ok = secret_password_store_sync(
-            &kTikTokSchema, SECRET_COLLECTION_DEFAULT, "OBS Multi-RTMP TikTok OAuth token",
-            token.c_str(), nullptr, &error, "service", TikTokConstants::kCredentialService,
-            "account", TikTokConstants::kCredentialAccount, nullptr);
-        if (error != nullptr)
-            g_error_free(error);
-        return ok != 0;
+        const auto &api = GetLibsecretApi();
+        return api.store(&kTikTokSchema, SECRET_COLLECTION_DEFAULT,
+                         "OBS Multi-RTMP TikTok OAuth token", token.c_str(), nullptr, nullptr,
+                         "service", TikTokConstants::kCredentialService, "account",
+                         TikTokConstants::kCredentialAccount, nullptr) != 0;
     }
 
     void remove() override
     {
-        GError *error = nullptr;
-        secret_password_clear_sync(&kTikTokSchema, nullptr, &error, "service",
-                                   TikTokConstants::kCredentialService, "account",
-                                   TikTokConstants::kCredentialAccount, nullptr);
-        if (error != nullptr)
-            g_error_free(error);
+        const auto &api = GetLibsecretApi();
+        api.clear(&kTikTokSchema, nullptr, nullptr, "service", TikTokConstants::kCredentialService,
+                  "account", TikTokConstants::kCredentialAccount, nullptr);
     }
 };
 
@@ -265,6 +305,8 @@ public:
 
 std::unique_ptr<ICredentialStore> CreateSecureCredentialStore()
 {
+    if (!GetLibsecretApi().valid())
+        return nullptr;
     // Every method fails closed when the Secret Service is unreachable.
     return std::make_unique<LibsecretCredentialStore>();
 }

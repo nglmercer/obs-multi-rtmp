@@ -26,7 +26,13 @@ TikTokTargetEditor::TikTokTargetEditor(OutputTargetConfigPtr, QWidget *parent)
     layout->addWidget(loginButton_ = new QPushButton(obs_module_text("TikTok.Login"), this), 2, 0);
     layout->addWidget(logoutButton_ = new QPushButton(obs_module_text("TikTok.Logout"), this), 2, 1, 1, 2);
     QObject::connect(loginButton_, &QPushButton::clicked, [this]() {
-        TikTokAuthManager::instance().login(this);
+        auto &auth = TikTokAuthManager::instance();
+        const auto status = auth.status();
+        if (status == TikTokAuthManager::Status::LoggingIn ||
+            status == TikTokAuthManager::Status::Validating)
+            auth.cancelLogin();
+        else
+            auth.login(this);
     });
     QObject::connect(logoutButton_, &QPushButton::clicked, [this]() {
         TikTokAuthManager::instance().logout(this);
@@ -116,7 +122,9 @@ void TikTokTargetEditor::UpdateAuth()
                       status == TikTokAuthManager::Status::Validating;
     loginButton_->setVisible(!authenticated);
     logoutButton_->setVisible(authenticated);
-    loginButton_->setEnabled(!busy);
+    loginButton_->setText(busy ? QString::fromUtf8(obs_module_text("TikTok.Cancel"))
+                               : QString::fromUtf8(obs_module_text("TikTok.Login")));
+    loginButton_->setEnabled(true);
     logoutButton_->setEnabled(!busy);
     applyButton_->setVisible(authenticated && !auth.isLiveAccessGranted());
     applyButton_->setEnabled(!busy);

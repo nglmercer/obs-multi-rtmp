@@ -112,51 +112,36 @@ fuzzy-matches an unrelated game. Category suggestions appear as you type.
 ### Linux support
 
 - Native packages: build with the `ubuntu-x86_64` preset
-  (`cmake --preset ubuntu-x86_64`). Requires libcurl development files
-  (`libcurl4-openssl-dev` on Ubuntu) and Qt 6 WebEngine development files
-  for the embedded login browser.
+  (`cmake --preset ubuntu-x86_64`). Requires Qt 6 base development files
+  (Core/Widgets/Network) and libcurl development files (`libcurl4-openssl-dev`
+  on Ubuntu). `libsecret-1-dev` is optional and enables secure credential
+  storage; it is loaded at runtime when available.
+  Qt WebEngine development files are **not** required.
 - Flatpak: the existing `com.obsproject.Studio.Plugin.MultiRTMP` extension
   manifest works unchanged (libcurl ships with the Freedesktop SDK, network
   access is inherited from OBS). See [FLATPAK.md](./FLATPAK.md).
 
-CI presets and Flatpak use `ENABLE_TIKTOK_LOGIN=AUTO`: embedded login is
-enabled only when a browser backend could be configured. Packages built
-without it show the browser-unavailable message. Use `ENABLE_TIKTOK_LOGIN=ON`
-to require login support (configuration fails if no backend is available), or
-`OFF` to disable it. Ubuntu CI installs `qt6-webengine-dev` and `libsecret-1-dev`.
+### External-browser TikTok login
 
-### Embedded login browser
+Interactive TikTok login uses the same external PKCE shape as Streamlabs
+Desktop: the plugin starts a short-lived loopback listener on `127.0.0.1`,
+opens the Streamlabs/TikTok login in the user's default browser, receives
+the authorization callback locally, and exchanges the PKCE code directly
+with Streamlabs.
 
-The interactive TikTok login needs an embedded browser. The plugin ships
-one backend per platform and picks it automatically:
+Because no browser is embedded in the OBS process, the normal Linux plugin
+binary has no `libQt6WebEngine*` dependency. In particular, it can load in
+OBS AppImage distributions whose bundled Qt does not provide a matching
+WebEngine runtime. Manual RTMP output does not depend on login or on any
+browser.
 
-| Platform | Backend | Runtime requirement |
-| --- | --- | --- |
-| Windows | Microsoft Edge WebView2 (native) | Evergreen WebView2 runtime |
-| Linux | Qt 6 WebEngine | Qt WebEngine |
-| macOS | Qt 6 WebEngine | Qt WebEngine |
-
-Windows uses the native WebView2 control, so a stock OBS installation
-without the Qt WebEngine runtime can still log in. The Evergreen WebView2
-runtime is installed together with Microsoft Edge; when it is missing, the
-login window explains how to install it
-(https://developer.microsoft.com/microsoft-edge/webview2/).
-
-Build configuration:
-
-- `ENABLE_TIKTOK_LOGIN=ON|OFF|AUTO` decides whether a missing browser
-  backend is a configuration error (`ON`), a warning (`AUTO`) or disables
-  the login (`OFF`).
-- `TIKTOK_BROWSER_BACKEND=auto|webview2|qtwebengine|none` selects the
-  backend explicitly. `auto` prefers WebView2 on Windows and Qt WebEngine
-  everywhere else. `webview2` is only valid on Windows, `none` disables
-  the embedded login.
-
-Official Windows builds use `ENABLE_TIKTOK_LOGIN=ON` and
-`TIKTOK_BROWSER_BACKEND=webview2`: the release pipeline fails when the
-WebView2 backend cannot be built, and the packaged plugin is verified to
-contain the WebView2 loader. The SDK is downloaded from a pinned NuGet
-package with a verified SHA-256 checksum; no browser is bundled.
+`TIKTOK_BROWSER_BACKEND` and `ENABLE_TIKTOK_LOGIN` now only control the
+legacy embedded-browser code used for optional in-app pages. They are not
+required for TikTok login. The `auto` configuration never selects Qt
+WebEngine implicitly; `qtwebengine` is still accepted as an explicit legacy
+backend for custom builds, but such builds are not AppImage-portable.
+Windows builds may still explicitly select the WebView2 backend for legacy
+embedded pages.
 
 ### Security notes
 
@@ -168,17 +153,13 @@ package with a verified SHA-256 checksum; no browser is bundled.
 - The credential is only ever sent to `https://streamlabs.com` over TLS
   with certificate verification enabled. It is never logged and never
   placed in RTMP URLs.
-- The login browser runs in a dedicated profile under the user
-  configuration directory
-  (`<config>/obs-multi-rtmp/tiktok-auth-webview`), never in the OBS
-  installation folder and never in the user's regular browser profile.
-  The browser has no host objects, no web messaging, no downloads, no
-  permissions and no local file access; the privileged token exchange only
-  runs on the expected HTTPS Streamlabs success document.
+- The loopback listener binds only to `127.0.0.1` on a random OS-assigned
+  port, accepts only the authorization callback shape, and closes after the
+  first completion. The authorization code and PKCE verifier are single-use
+  memory values and are never logged. Token exchange no longer depends on
+  privileged JavaScript or cookies inside an embedded browser profile.
 - Logging deliberately redacts authentication credentials and stream keys:
-  auth URLs are logged as host + path only, without query strings. The
-  observed navigation URL is stored without its query string, so the
-  single-use authorization code is never kept in memory or logs.
+  auth URLs are logged as host + path only, without query strings.
 - Generated RTMP server/key pairs remain in memory only.
 
 ### Troubleshooting
@@ -188,8 +169,8 @@ package with a verified SHA-256 checksum; no browser is bundled.
 - "TikTok LIVE is not available for this account.": the linked
   TikTok/Streamlabs account is not eligible for LIVE. Use the
   "Apply for TikTok Live Permission" button next to the account status
-  to open TikTok's official application page in the embedded browser
-  and apply yourself; approval is TikTok's decision and may take time.
+  to open TikTok's official application page in your browser and apply
+  yourself; approval is TikTok's decision and may take time.
   After applying, the status changes to pending, and the plugin
   re-checks eligibility automatically (the button hides once access is
   granted).
@@ -199,17 +180,9 @@ package with a verified SHA-256 checksum; no browser is bundled.
   unknown": check network access and proxy settings. Requests time out
   after 5 s (connect) / 15 s (total); saved credentials are kept and
   revalidated later.
-- "The embedded TikTok login browser is not available in this build.": the
-  package was built without a login backend. On Windows use a package
-  built with the WebView2 backend, on Linux/macOS one built with the Qt
-  WebEngine backend.
-- "The Microsoft Edge WebView2 runtime is not installed. ...": install the
-  Evergreen WebView2 runtime
-  (https://developer.microsoft.com/microsoft-edge/webview2/) and retry. It
-  normally comes with Microsoft Edge.
-- "The embedded login browser could not be started.": the browser backend
-  could not initialize. Restart OBS and retry; if it persists, check the
-  OBS log for the reported error code.
+- If the system browser does not open after "Login with TikTok", check the
+  default-browser/xdg-open configuration and the OBS log. The plugin itself
+  does not require Qt WebEngine or WebView2 for login.
 - "The shared OBS encoder is unavailable. ...": the target shares OBS's
   streaming (or recording) encoder but that OBS output is not running.
   Either start the corresponding OBS output first, or open Modify and pick
